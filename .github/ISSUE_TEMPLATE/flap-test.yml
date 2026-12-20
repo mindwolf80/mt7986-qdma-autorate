@@ -1,0 +1,66 @@
+name: Flap mode test report
+description: Share how --flap did on your line. Every line type helps.
+title: "Flap test: [ISP] [line type]"
+labels: ["flap-test"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing! Run one Waveform bufferbloat test with flap off and one with it on, then fill this in.
+        Test here: https://www.waveform.com/tools/bufferbloat
+  - type: dropdown
+    id: line
+    attributes:
+      label: Line type
+      options:
+        - Cable (DOCSIS)
+        - DSL / VDSL2
+        - Fiber
+        - Cellular / 5G home internet
+        - Fixed wireless
+        - Satellite (Starlink or other)
+        - Other (say below)
+    validations:
+      required: true
+  - type: input
+    id: isp
+    attributes:
+      label: ISP and plan speeds
+      placeholder: "Example: Spectrum, 300 down / 20 up"
+    validations:
+      required: true
+  - type: input
+    id: router
+    attributes:
+      label: Router and OpenWrt version
+      placeholder: "Example: GL-MT6000, OpenWrt 25.12.6"
+    validations:
+      required: true
+  - type: input
+    id: args
+    attributes:
+      label: Options you ran with
+      placeholder: "Example: --flap"
+  - type: input
+    id: off
+    attributes:
+      label: Waveform result with flap OFF (link)
+    validations:
+      required: true
+  - type: input
+    id: on
+    attributes:
+      label: Waveform result with flap ON (link)
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log lines
+      description: "Paste the output of: logread -e qdma-autorate"
+      render: shell
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Gaming, video calls, anything you noticed with it on or off.

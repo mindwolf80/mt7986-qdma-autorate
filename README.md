@@ -203,9 +203,9 @@ Tested so far: host self-tests, plus a dry run on my AT&T 1 Gbit fiber, where it
 load (fiber doesn't bloat). It has not been run on a cable line yet.
 
 **Please test and post your results.** Flap mode needs real lines to prove itself, cable especially.
-If you try it, open a GitHub issue with:
+If you try it, fill in the [flap test report](https://github.com/mindwolf80/mt7986-qdma-autorate/issues/new?template=flap-test.yml). It asks for:
 
-- your ISP, plan speeds and line type (cable, fiber, DSL)
+- your ISP, plan speeds and line type (cable, DSL/VDSL2, fiber, cellular/5G home, fixed wireless, satellite)
 - a [Waveform bufferbloat test](https://www.waveform.com/tools/bufferbloat) with flap off and with it on
 - the lines from `logread -e qdma-autorate` (when it set, cut or raised its cap)
 
