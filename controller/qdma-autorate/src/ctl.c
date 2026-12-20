@@ -3,7 +3,8 @@
 #include "ctl.h"
 
 const char *ctl_action_name[] = { "hold", "dec", "inc", "nosig", "holdoff", "cooldown", "inc_fast", "nobind",
-				  "probewait", "noload", "stale", "excess" };
+				  "probewait", "noload", "stale", "excess", "open", "seed", "raise",
+				  "forget" };
 
 void bind_push(struct bind_hist *b, unsigned int window, bool backlog)
 {
@@ -157,7 +158,7 @@ static enum ctl_action increase(const struct ctl_cfg *c, struct ctl_state *s)
  * probe_interval. Rates are kept on the hardware quantum.
  */
 static enum ctl_action increase_v4(const struct ctl_cfg *c, struct ctl_state *s, uint64_t now,
-				   bool have_signal, double signal_ms, bool binding)
+				   bool have_signal, double signal_ms, bool binding, double cap)
 {
 	enum ctl_action a;
 
@@ -184,8 +185,8 @@ static enum ctl_action increase_v4(const struct ctl_cfg *c, struct ctl_state *s,
 		s->last_probe = now;
 		a = ACT_INC;
 	}
-	if (s->rate > ctl_ceil(c, s))
-		s->rate = ctl_ceil(c, s);
+	if (s->rate > cap)
+		s->rate = cap;
 	s->rate = hw_rate(s->rate);
 	return a;
 }
@@ -263,13 +264,129 @@ static enum ctl_action step_v4(const struct ctl_cfg *c, struct ctl_state *s, uin
 		s->integ = 0;
 		return cut(c, s, now, c->load_gate > 0 || s->rate < achieved ? s->rate : achieved, true);
 	}
-	return increase_v4(c, s, now, have_signal, signal_ms, binding);
+	return increase_v4(c, s, now, have_signal, signal_ms, binding, ctl_ceil(c, s));
+}
+
+double ctl_cap(const struct ctl_cfg *c, const struct ctl_state *s)
+{
+	double cap;
+
+	if (!c->flap)
+		return ctl_ceil(c, s);
+	if (s->peak <= 0)
+		return 0;
+	cap = hw_rate(s->peak * (1 - c->flap_margin));
+	return cap < 1 ? 1 : cap;	/* never 0: writing 0 uncaps the hardware */
+}
+
+/* v6 flap: forget the peak, stop shaping until the line shows its edge again. */
+static void flap_open(struct ctl_state *s)
+{
+	s->peak = s->best_clean = s->rate = s->target = s->integ = 0;
+	s->pin_since = s->last_cut = s->holdoff_until = 0;
+	s->stale = false;
+}
+
+/*
+ * v6 flap rules: nothing configured, everything learned.
+ * - open (no peak yet, or forgotten): rate 0 = hardware uncapped. The first sustained lag under load (the
+ *   excess-delay integral) seeds the peak from the 1 s WAN rx, i.e. what the line delivered when it bloated,
+ *   never below the best rate seen clean while open. The rate starts one margin under it.
+ * - cap = peak * (1 - margin). Increases (v4 rule: binding, low delay) stop at the cap.
+ * - lag trigger: cut from min(rate, 1 s WAN rx); the peak drops to that base, so the cap lands one margin
+ *   under where the lag started. This is the only thing that lowers the rate or the peak.
+ * - raise: pinned at the cap, binding, low delay for flap_raise_ns and flap_quiet_ns past the last cut ->
+ *   peak * (1 + raise_frac). Binding means demand exceeds the cap, so a server-limited flow never raises it.
+ * - forget: no seed, cut or raise for flap_forget_ns -> open again and relearn from the next real download.
+ * - stale (loaded, no ePPing samples): hold where it is (at or under the cap); there is no floor to drop to.
+ * The rate never goes below 1 Mbit/s while shaping, because 0 means uncapped.
+ */
+static enum ctl_action step_flap(const struct ctl_cfg *c, struct ctl_state *s, uint64_t now, bool have_signal,
+				 double signal_ms, bool binding, double load, uint64_t last_sample)
+{
+	double dt = s->last_step && now > s->last_step ? (double)(now - s->last_step) / 1e9 : 0;
+	double cap, base;
+
+	s->last_step = now;
+	if (s->peak > 0 && c->flap_forget_ns && now >= s->peak_changed + c->flap_forget_ns) {
+		flap_open(s);
+		return ACT_FORGET;
+	}
+	if (s->peak > 0 && c->load_gate > 0 && load < c->load_gate * s->rate) {
+		s->integ = 0;
+		s->pin_since = 0;
+		return ACT_NOLOAD;
+	}
+	if (s->peak > 0 && c->stale_ns && now >= last_sample + c->stale_ns) {	/* open: nothing to protect */
+		s->integ = 0;
+		s->pin_since = 0;
+		s->stale = true;
+		return ACT_STALE;
+	}
+	s->stale = false;
+	if (have_signal) {
+		s->integ += (signal_ms - c->hi_ms) * dt;
+		if (s->integ < 0)
+			s->integ = 0;
+		if (c->cut_integral > 0 && s->integ > 2 * c->cut_integral)
+			s->integ = 2 * c->cut_integral;
+	}
+	if (s->peak <= 0) {
+		if (have_signal && signal_ms < c->lo_ms && load > s->best_clean)
+			s->best_clean = load;
+		if (!have_signal || signal_ms <= c->hi_ms || load < 1)
+			return ACT_OPEN;
+		if (c->cut_integral > 0 && s->integ < c->cut_integral)
+			return ACT_EXCESS;
+		s->peak = load > s->best_clean ? load : s->best_clean;
+		s->rate = ctl_cap(c, s);
+		s->target = s->integ = 0;
+		s->pin_since = 0;
+		s->last_cut = s->peak_changed = now;
+		s->holdoff_until = now + c->holdoff_ns;
+		return ACT_SEED;
+	}
+	cap = ctl_cap(c, s);
+	if (have_signal && signal_ms > c->hi_ms) {
+		s->pin_since = 0;
+		if (c->cut_integral > 0 && s->integ < c->cut_integral)
+			return ACT_EXCESS;
+		if (ctl_in_cooldown(c, s, now))
+			return ACT_COOLDOWN;
+		base = load > 0 && load < s->rate ? load : s->rate;
+		if (base < s->peak)
+			s->peak = base;
+		if (s->peak < 1)
+			s->peak = 1;
+		s->rate = ctl_cap(c, s);
+		s->target = s->integ = 0;
+		s->last_cut = s->peak_changed = now;
+		s->holdoff_until = now + c->holdoff_ns;
+		return ACT_DEC;
+	}
+	/* pinned at the cap with delay under the cut threshold: time the run; raise only on a clean, binding tick */
+	if (have_signal && s->rate >= cap) {
+		if (!s->pin_since)
+			s->pin_since = now;
+		if (now - s->pin_since >= c->flap_raise_ns && now >= s->last_cut + c->flap_quiet_ns &&
+		    binding && signal_ms < c->lo_ms) {
+			s->peak *= 1 + c->flap_raise_frac;
+			s->pin_since = 0;
+			s->peak_changed = now;
+			return ACT_RAISE;
+		}
+	} else if (s->rate < cap) {
+		s->pin_since = 0;
+	}
+	return increase_v4(c, s, now, have_signal, signal_ms, binding, cap);
 }
 
 enum ctl_action ctl_step(const struct ctl_cfg *c, struct ctl_state *s, uint64_t now,
 			 bool have_signal, double signal_ms, double achieved, bool binding,
 			 double load, uint64_t last_sample)
 {
+	if (c->flap)
+		return step_flap(c, s, now, have_signal, signal_ms, binding, load, last_sample);
 	if (c->bind_backlog_frac > 0)
 		return step_v4(c, s, now, have_signal, signal_ms, achieved, binding, load, last_sample);
 	if (!have_signal)

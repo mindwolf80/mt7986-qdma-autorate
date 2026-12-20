@@ -167,6 +167,11 @@ limitations for the tradeoff).
 | `--refresh-ms` | minimum interval between rate writes to the kernel module (default `300`) |
 | `--log PATH` | write a once-a-second rate/RTT line (`rate`, `rtt_ms`, `delay_ms`, `rx_mbps`, `flows`, `ceil`, `action`), rotating at 1 MB with one old file kept (`-` = off) |
 | `--ceil-creep` | after 5 continuous minutes pinned at the ceiling with delay under `--cut-thresh`, raise the ceiling by 2%; never below the configured ceiling; off by default |
+| `--flap` | v6, experimental: learned cap, no `--cir`/`--floor`/`--ceil`/`--start` (see below); off by default |
+| `--flap-margin` | cap = learned peak × (1 − margin) (default `0.05`) |
+| `--flap-raise-s`, `--flap-raise-pct` | pinned at the cap, clean and binding this long → raise the peak this many % (defaults `10`, `2`) |
+| `--flap-quiet-s` | no raise this soon after a lag cut (default `300`) |
+| `--flap-forget-h` | no seed, cut or raise for this long → forget the peak and relearn (default `3`, 0 = never) |
 
 `qdma-autorate -h` lists every flag.
 
@@ -179,6 +184,23 @@ the ceiling a bit above the speed you actually get:
 
 The hardware encodes rates as MAN × 10^EXP kbit/s: 1 Mbit/s steps up to 127, 10 Mbit/s steps up to 1270, then 100 Mbit/s
 steps.
+
+### Flap mode (v6, experimental)
+
+`--flap` drops every configured rate. The hardware starts uncapped. The first sustained lag under load (the same
+excess-delay integral as `--cut-integral-ms`) seeds a learned peak from the 1 s WAN rx rate, i.e. what the line delivered
+when it bloated, and the cap sits one margin (5%) under it. A lag cut is the only thing that lowers anything: the peak
+drops to min(rate, rx) and the cap lands 5% under where the lag started. There is no floor. When downloads keep pushing
+against the cap with clean delay (binding, so a slow server can't do it), the peak rises 2% every 10 s, but not within
+5 minutes of the last cut. After 3 hours with no seed, cut or raise it forgets the peak and relearns from the next real
+download. A line that never bloats is never shaped.
+
+```
+	option args '--flap'
+```
+
+Tested so far: host self-tests, plus a dry run on my AT&T 1 Gbit fiber, where it correctly stayed open under ~1 Gbit of
+load (fiber doesn't bloat). It has not been run on a cable line yet; reports welcome.
 
 ### Choosing the ceiling
 

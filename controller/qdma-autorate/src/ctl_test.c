@@ -131,6 +131,107 @@ static void test_v5(void)
 	}
 }
 
+/* v6 flap defaults as shipped: v5 detector settings, nothing configured for rates */
+static const struct ctl_cfg C6 = {
+	.hi_ms = 10, .lo_ms = 5, .dec = 0.95, .holdoff_ns = 300 * NS_MS, .base_ns = 30000 * NS_MS,
+	.cur_ns = 100 * NS_MS, .qual_ns = 300 * NS_MS, .min_samples = 3, .target_frac = 0.97, .cooldown_ns = 400 * NS_MS,
+	.bind_backlog_frac = 0.8, .probe_step = 10, .fast_step = 20, .probe_interval_ns = 500 * NS_MS,
+	.cut_integral = 1.0, .load_gate = 0.5, .stale_ns = 2000 * NS_MS,
+	.flap = true, .flap_margin = 0.05, .flap_raise_frac = 0.02, .flap_raise_ns = 10000 * NS_MS,
+	.flap_quiet_ns = 300000 * NS_MS, .flap_forget_ns = 3ULL * 3600000 * NS_MS,
+};
+
+static void test_flap(void)
+{
+	uint64_t t0 = 1000000 * NS_MS, t, T = 100 * NS_MS;
+	struct ctl_state s;
+	enum ctl_action a;
+	int k;
+
+	/* open: hardware uncapped (rate 0), idle or clean load never shapes; clean load is remembered */
+	s = (struct ctl_state){ .last_step = t0 - T };
+	assert(ctl_step(&C6, &s, t0, false, 0, 0, false, 0, t0) == ACT_OPEN && s.rate == 0 && ctl_cap(&C6, &s) == 0);
+	assert(ctl_step(&C6, &s, t0 + T, true, 2, 250, false, 250, t0 + T) == ACT_OPEN && s.best_clean == 250);
+	/* open with no samples at all: no stale action, still open */
+	assert(ctl_step(&C6, &s, t0 + 60000 * NS_MS, false, 0, 300, false, 300, t0) == ACT_OPEN && !s.stale);
+	/* a single small splash does not seed; sustained lag does: peak = 1 s rx, rate one margin under */
+	s = (struct ctl_state){ .last_step = t0 - T };
+	assert(ctl_step(&C6, &s, t0, true, 15, 300, false, 300, t0) == ACT_EXCESS && s.peak == 0);
+	assert(ctl_step(&C6, &s, t0 + T, true, 15, 300, false, 300, t0) == ACT_SEED);
+	assert(s.peak == 300 && s.rate == 280 && ctl_cap(&C6, &s) == 280);	/* 285 -> quantum 280 */
+	/* right after the seed: cooldown, no second cut */
+	assert(ctl_step(&C6, &s, t0 + 2 * T, true, 30, 280, true, 280, t0) == ACT_COOLDOWN && s.rate == 280);
+	/* the seed never lands under the best rate seen clean while open */
+	s = (struct ctl_state){ .last_step = t0 - T, .best_clean = 320 };
+	assert(ctl_step(&C6, &s, t0, true, 25, 250, false, 250, t0) == ACT_SEED && s.peak == 320 && s.rate == 300);
+
+	/* increases stop at the cap (peak 300 -> cap 280) */
+	s = (struct ctl_state){ .peak = 300, .rate = 250, .peak_changed = t0, .last_step = t0 - T };
+	for (t = t0; t < t0 + 5000 * NS_MS; t += T)
+		ctl_step(&C6, &s, t, true, 2, s.rate, true, s.rate, t);
+	assert(s.rate == 280 && s.peak == 300);
+
+	/* lag cut: from min(rate, 1 s rx); the peak follows, the rate lands one margin under it */
+	s = (struct ctl_state){ .peak = 300, .rate = 280, .peak_changed = t0, .last_step = t0 - T };
+	assert(ctl_step(&C6, &s, t0, true, 25, 260, true, 260, t0) == ACT_DEC);
+	assert(s.peak == 260 && s.rate == 240 && s.last_cut == t0);		/* 247 -> 240 */
+	/* lag at the cap itself: peak = rate, cap one margin below */
+	s = (struct ctl_state){ .peak = 300, .rate = 280, .peak_changed = t0, .last_step = t0 - T };
+	assert(ctl_step(&C6, &s, t0, true, 25, 280, true, 290, t0) == ACT_DEC && s.peak == 280 && s.rate == 260);
+
+	/* server-limited flow: clean but never binding -> the peak never moves */
+	s = (struct ctl_state){ .peak = 300, .rate = 280, .peak_changed = t0, .last_step = t0 - T };
+	for (t = t0; t < t0 + 1200000 * NS_MS; t += T)
+		ctl_step(&C6, &s, t, true, 1, 280, false, 280, t);
+	assert(s.peak == 300 && s.rate == 280);
+
+	/* raise: pinned, clean, binding; waits the quiet time after the last cut, then +2 % per 10 s pinned */
+	s = (struct ctl_state){ .peak = 300, .rate = 280, .peak_changed = t0, .last_cut = t0, .last_step = t0 - T };
+	for (t = t0; t < t0 + 300000 * NS_MS; t += T)
+		assert(ctl_step(&C6, &s, t, true, 1, s.rate, true, s.rate, t) != ACT_RAISE);
+	assert(s.peak == 300);
+	assert(ctl_step(&C6, &s, t, true, 1, s.rate, true, s.rate, t) == ACT_RAISE && fabs(s.peak - 306) < 1e-9);
+	/* the cap moves on the quantum (306 * 0.95 = 290.7 -> 290) and probes follow it */
+	for (k = 0, t += T; k < 20; k++, t += T)
+		ctl_step(&C6, &s, t, true, 1, s.rate, true, s.rate, t);
+	assert(s.rate == 290);
+	/* a tick between the thresholds keeps the run but cannot raise; a tick above restarts it */
+	s = (struct ctl_state){ .peak = 300, .rate = 280, .peak_changed = t0, .last_step = t0 - T };
+	for (t = t0; t < t0 + 10000 * NS_MS; t += T)
+		ctl_step(&C6, &s, t, true, 1, 280, true, 280, t);
+	assert(ctl_step(&C6, &s, t, true, 7, 280, true, 280, t) == ACT_HOLD && s.peak == 300);
+	assert(ctl_step(&C6, &s, t + T, true, 1, 280, true, 280, t) == ACT_RAISE);
+	s = (struct ctl_state){ .peak = 300, .rate = 280, .peak_changed = t0, .last_step = t0 - T };
+	for (t = t0; t < t0 + 9900 * NS_MS; t += T)
+		ctl_step(&C6, &s, t, true, 1, 280, true, 280, t);
+	ctl_step(&C6, &s, t, true, 12, 280, true, 280, t);			/* above: EXCESS, run restarts */
+	assert(s.pin_since == 0);
+
+	/* idle (under the load gate): hold, whatever the signal */
+	s = (struct ctl_state){ .peak = 300, .rate = 280, .peak_changed = t0, .last_step = t0 - T };
+	assert(ctl_step(&C6, &s, t0, true, 40, 20, false, 20, t0) == ACT_NOLOAD && s.rate == 280);
+	/* stale while loaded: hold at the cap, no floor to drop to */
+	assert(ctl_step(&C6, &s, t0 + 2000 * NS_MS, false, 0, 280, true, 280, t0) == ACT_STALE);
+	assert(s.rate == 280 && s.peak == 300 && s.stale);
+
+	/* forget: 3 h without a seed, cut or raise -> open again; the next lag relearns */
+	s = (struct ctl_state){ .peak = 300, .rate = 280, .peak_changed = t0, .last_step = t0 - T };
+	a = ctl_step(&C6, &s, t0 + 3ULL * 3600000 * NS_MS - T, true, 1, 20, false, 20, t0);
+	assert(a == ACT_NOLOAD && s.peak == 300);
+	t = t0 + 3ULL * 3600000 * NS_MS;
+	assert(ctl_step(&C6, &s, t, true, 1, 20, false, 20, t) == ACT_FORGET && s.peak == 0 && s.rate == 0);
+	assert(ctl_step(&C6, &s, t + T, true, 2, 20, false, 20, t) == ACT_OPEN && ctl_cap(&C6, &s) == 0);
+
+	/* never 0 while shaping (0 uncaps the hardware) */
+	s = (struct ctl_state){ .peak = 1.02, .rate = 1, .peak_changed = t0, .last_step = t0 - T };
+	assert(ctl_cap(&C6, &s) == 1);
+	assert(ctl_step(&C6, &s, t0, true, 30, 1, true, 0.5, t0) == ACT_DEC && s.rate == 1 && s.peak == 1);
+
+	/* flap off: the v5 paths are untouched (ctl_cap = ctl_ceil) */
+	s = (struct ctl_state){ .rate = 370 };
+	assert(ctl_cap(&C5, &s) == 375);
+}
+
 int main(void)
 {
 	static struct flow_win f;
@@ -285,6 +386,7 @@ int main(void)
 		assert(step(&C4, &s, t0, true, 1, 380, true) == ACT_INC && s.rate == 380);
 	}
 	test_v5();
+	test_flap();
 	puts("ctl_test: all passed");
 	return 0;
 }

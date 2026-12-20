@@ -297,6 +297,11 @@ static void usage(const char *p)
 		"  --cir MBPS      committed rate: floor = cir x --floor-pct (0.95), ceil = cir x --ceil-pct (1.25),\n"
 		"                  start = cir unless given; explicit --floor/--ceil/--start win\n"
 		"  --ceil-creep    +2%% ceiling after 5 min at it with delay under --cut-thresh, 5 min between raises (off)\n"
+		"  v6: --flap      learned cap, no --cir/--floor/--ceil/--start: open (uncapped) until the first sustained\n"
+		"                  lag under load seeds the peak from the 1 s WAN rx; cap = peak x (1 - --flap-margin 0.05);\n"
+		"                  a lag cut drops the peak to min(rate, rx); pinned at the cap, clean and binding for\n"
+		"                  --flap-raise-s 10 (and --flap-quiet-s 300 past the last cut) -> peak +--flap-raise-pct 2;\n"
+		"                  no seed/cut/raise for --flap-forget-h 3 -> open and relearn (0 = never)\n"
 		"  --log PATH      1 s rate-vs-RTT log (/tmp/qdma-autorate.log, rotated at 1 MB to PATH.1; - = off)\n"
 		"  SIGUSR1 detaches ePPing (no samples), a second SIGUSR1 reattaches it (stale-path test)\n"
 		"  v4: --bind-backlog-frac 0.8 --bind-window-ms 500 (cap binding = LAN backlog > 0 on >= frac of ticks;\n"
@@ -317,7 +322,9 @@ int main(int argc, char **argv)
 			     .fast_frac = 0.02, .target_frac = 0.97, .cooldown_ns = 400 * NS_MS,
 			     .bind_backlog_frac = 0.8, .probe_step = 10, .fast_step = 20,
 			     .probe_interval_ns = 500 * NS_MS,	/* v4; --bind-backlog-frac 0 = v2 rules */
-			     .cut_integral = 1.0, .load_gate = 0.5, .stale_ns = 2000 * NS_MS };	/* v5 */
+			     .cut_integral = 1.0, .load_gate = 0.5, .stale_ns = 2000 * NS_MS,	/* v5 */
+			     .flap_margin = 0.05, .flap_raise_frac = 0.02, .flap_raise_ns = 10000 * NS_MS,
+			     .flap_quiet_ns = 300000 * NS_MS, .flap_forget_ns = 3ULL * 3600000 * NS_MS };	/* v6, off */
 	const char *lan_dev = "eth0", *lan_kind = "cake";
 	unsigned int lan_major = 1;
 	double bind_window_ms = 500;
@@ -364,7 +371,8 @@ int main(int argc, char **argv)
 		{ "lan-parent", 1, 0, 30 }, { "lan-kind", 1, 0, 31 },
 		{ "cut-integral-ms", 1, 0, 32 }, { "load-gate", 1, 0, 33 }, { "stale-ms", 1, 0, 34 },
 		{ "cir", 1, 0, 35 }, { "floor-pct", 1, 0, 36 }, { "ceil-pct", 1, 0, 37 }, { "ceil-creep", 0, 0, 38 },
-		{ "log", 1, 0, 39 },
+		{ "log", 1, 0, 39 }, { "flap", 0, 0, 40 }, { "flap-margin", 1, 0, 41 }, { "flap-raise-s", 1, 0, 42 },
+		{ "flap-raise-pct", 1, 0, 43 }, { "flap-quiet-s", 1, 0, 44 }, { "flap-forget-h", 1, 0, 45 },
 		{ "csv", 1, 0, 'w' }, { "help", 0, 0, 'h' }, { 0 }
 	};
 
@@ -415,11 +423,26 @@ int main(int argc, char **argv)
 		case 37: ceil_pct = v; break;
 		case 38: c.ceil_creep = true; break;
 		case 39: log_path = optarg; break;
+		case 40: c.flap = true; break;
+		case 41: c.flap_margin = v; break;
+		case 42: c.flap_raise_ns = v * 1000 * NS_MS; break;
+		case 43: c.flap_raise_frac = v / 100; break;
+		case 44: c.flap_quiet_ns = v * 1000 * NS_MS; break;
+		case 45: c.flap_forget_ns = (uint64_t)(v * 3600000) * NS_MS; break;
 		default: usage(argv[0]); return opt == 'h' ? 0 : 1;
 		}
 	}
 	if (cir < 0 || floor_pct <= 0 || ceil_pct < floor_pct) {
 		fprintf(stderr, "invalid parameters\n");
+		return 1;
+	}
+	if (c.flap && (cir > 0 || floor_set || ceil_set || start_set || c.ceil_creep)) {
+		fprintf(stderr, "--flap learns its own rates: drop --cir/--floor/--ceil/--start/--ceil-creep\n");
+		return 1;
+	}
+	if (c.flap && (c.bind_backlog_frac <= 0 || c.flap_margin <= 0 || c.flap_margin >= 0.5 ||
+		       c.flap_raise_frac <= 0 || c.flap_raise_frac > 0.25 || !c.flap_raise_ns)) {
+		fprintf(stderr, "invalid --flap parameters (needs --bind-backlog-frac > 0, margin 0-0.5, raise 0-25 %%)\n");
 		return 1;
 	}
 	if (cir > 0) {	/* explicit --floor/--ceil/--start override the CIR-derived values */
@@ -532,31 +555,40 @@ int main(int argc, char **argv)
 		goto out;
 	}
 	if (csv)
-		fprintf(csv, "t_mono_s,t_epoch,rate,written,achieved,signal_ms,n_flows,action,rtt_events,map_full,flow_drop,write_err,ts_cleaned,target,cooldown,hw_rate,backlog,binding,load,integ,stale\n");
+		fprintf(csv, "t_mono_s,t_epoch,rate,written,achieved,signal_ms,n_flows,action,rtt_events,map_full,flow_drop,write_err,ts_cleaned,target,cooldown,hw_rate,backlog,binding,load,integ,stale,peak\n");
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 	signal(SIGUSR1, on_signal);
 	memset(&s, 0, sizeof(s));
-	s.rate = c.start;
+	s.rate = c.flap ? 0 : c.start;	/* flap: open (0 = hardware uncapped) until the first lag seeds the peak */
 	t_start = t_prev = now_ns(CLOCK_MONOTONIC);
 	last_sample_ns = t_start;
 	next_log = t_start + 1000 * NS_MS;
 	load_n = (unsigned int)(1000 / tick_ms + 0.5) + 1;	/* samples spanning 1 s */
 	next_tick = t_start + tick_ms * NS_MS;
 	next_clean = t_start + 1000 * NS_MS;
-	if (verbose)
-		fprintf(stderr, "qdma-autorate: %s ifindex %d, tcx links %d/%d, start %.0f floor %.0f ceil %.0f, cut>%.1f inc<%.1f ms, "
-		"cooldown %llu ms, cur %llu qual %llu ms, v4 %s (backlog %s %s 1:, frac %.2f/%.0f ms, probe %.0f/%llu ms, fast %.0f), "
+	if (verbose) {
+		char rates[64];
+
+		if (c.flap)
+			snprintf(rates, sizeof(rates), "rates learned (flap, open)");
+		else
+			snprintf(rates, sizeof(rates), "start %.0f floor %.0f ceil %.0f", c.start, c.floor, c.ceil);
+		fprintf(stderr, "qdma-autorate: %s ifindex %d, tcx links %d/%d, %s, cut>%.1f inc<%.1f ms, "
+		"cooldown %llu ms, cur %llu qual %llu ms, v4 %s (backlog %s %s %u:, frac %.2f/%.0f ms, probe %.0f/%llu ms, fast %.0f), "
 		"pure ACKs %s, refresh %.0f ms, v5 cut-integral %.2f ms*s load-gate %.2f stale %llu ms cir %.0f "
-		"ceil-creep %s, log %s, writing %s\n",
-		ifname, ifindex, link_in, link_eg, c.start, c.floor, c.ceil, c.hi_ms, c.lo_ms,
+		"ceil-creep %s, flap %s (margin %.2f raise %.1f%%/%llu s quiet %llu s forget %.1f h), log %s, writing %s\n",
+		ifname, ifindex, link_in, link_eg, rates, c.hi_ms, c.lo_ms,
 		(unsigned long long)(c.cooldown_ns / NS_MS), (unsigned long long)(c.cur_ns / NS_MS),
-		(unsigned long long)(c.qual_ns / NS_MS), c.bind_backlog_frac > 0 ? "on" : "off", lan_dev, lan_kind,
+		(unsigned long long)(c.qual_ns / NS_MS), c.bind_backlog_frac > 0 ? "on" : "off", lan_dev, lan_kind, lan_major,
 		c.bind_backlog_frac, bind_window_ms, c.probe_step, (unsigned long long)(c.probe_interval_ns / NS_MS),
 		c.fast_step, pure_acks ? "on" : "off", refresh_ms, c.cut_integral, c.load_gate,
-		(unsigned long long)(c.stale_ns / NS_MS), cir, c.ceil_creep ? "on" : "off", *log_path ? log_path : "off",
+		(unsigned long long)(c.stale_ns / NS_MS), cir, c.ceil_creep ? "on" : "off", c.flap ? "on" : "off",
+		c.flap_margin, c.flap_raise_frac * 100, (unsigned long long)(c.flap_raise_ns / NS_MS / 1000),
+		(unsigned long long)(c.flap_quiet_ns / NS_MS / 1000), c.flap_forget_ns / NS_MS / 3600000.0, *log_path ? log_path : "off",
 		rate_fd >= 0 ? rate_path : "(dry run)");
+	}
 
 	while (!stop) {
 		uint64_t now = now_ns(CLOCK_MONOTONIC);
@@ -628,7 +660,13 @@ int main(int argc, char **argv)
 			bind_push(&bh, (unsigned int)(bind_window_ms / tick_ms + 0.5), backlog > 0);
 		binding = nl >= 0 && bind_binding(&bh, c.bind_backlog_frac);
 		act = ctl_step(&c, &s, now, n > 0, signal_ms, achieved, binding, load, last_sample_ns);
-		if (ctl_ceil(&c, &s) != last_ceil) {
+		if (c.flap) {
+			if (act == ACT_SEED || act == ACT_RAISE || act == ACT_FORGET || (act == ACT_DEC && ctl_cap(&c, &s) != last_ceil))
+				fprintf(stderr, "qdma-autorate: flap %s: peak %.1f, cap %.0f -> %.0f Mbit/s%s\n",
+					ctl_action_name[act], s.peak, last_ceil, ctl_cap(&c, &s),
+					ctl_cap(&c, &s) > 0 ? "" : " (open)");
+			last_ceil = ctl_cap(&c, &s);
+		} else if (ctl_ceil(&c, &s) != last_ceil) {
 			if (last_ceil)
 				fprintf(stderr, "qdma-autorate: ceil creep: ceiling %.1f -> %.1f Mbit/s\n", last_ceil, ctl_ceil(&c, &s));
 			last_ceil = ctl_ceil(&c, &s);
@@ -640,24 +678,27 @@ int main(int argc, char **argv)
 			strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", localtime(&wall));
 			if (n)
 				snprintf(line, sizeof(line), "%s rate=%d rtt_ms=%.1f delay_ms=%.1f rx_mbps=%.1f flows=%d ceil=%.1f action=%s\n",
-					 ts, last_written, median(curs, n), signal_ms, load, n, ctl_ceil(&c, &s), ctl_action_name[act]);
+					 ts, last_written, median(curs, n), signal_ms, load, n, ctl_cap(&c, &s), ctl_action_name[act]);
 			else
 				snprintf(line, sizeof(line), "%s rate=%d rtt_ms=- delay_ms=- rx_mbps=%.1f flows=0 ceil=%.1f action=%s\n",
-					 ts, last_written, load, ctl_ceil(&c, &s), ctl_action_name[act]);
+					 ts, last_written, load, ctl_cap(&c, &s), ctl_action_name[act]);
 			logf = log_line(logf, log_path, line);
 			next_log += 1000 * NS_MS;
 			if (next_log < now)
 				next_log = now + 1000 * NS_MS;
 		}
 		if (s.stale != was_stale) {
-			fprintf(stderr, s.stale ? "qdma-autorate: stale-samples -> floor (%.0f Mbit/s)\n"
+			fprintf(stderr, s.stale ? (c.flap ? "qdma-autorate: stale-samples -> hold (%.0f Mbit/s)\n"
+						     : "qdma-autorate: stale-samples -> floor (%.0f Mbit/s)\n")
 						: "qdma-autorate: samples back, normal control from %.0f Mbit/s\n", s.rate);
 			was_stale = s.stale;
 		}
 
 		want = (int)s.rate;
 		/* half a tick of slack: tick jitter must not push a 300 ms refresh to 400 ms */
-		if (rate_fd >= 0 && (want != last_written || now - last_write_ns + tick_ms * NS_MS / 2 >= refresh_ms * NS_MS)) {
+		/* 0 (flap open) uncaps the hardware: written once on the change, no refresh (each 0 write logs a restore) */
+		if (rate_fd >= 0 && (want != last_written ||
+				     (want > 0 && now - last_write_ns + tick_ms * NS_MS / 2 >= refresh_ms * NS_MS))) {
 			werr = write_rate(rate_fd, want);
 			if (!werr) {
 				last_written = want;
@@ -676,9 +717,9 @@ int main(int argc, char **argv)
 			s.rate, last_written, achieved);
 		if (n)
 			fprintf(csv, "%.2f", signal_ms);
-		fprintf(csv, ",%d,%s,%lu,%lu,%lu,%d,%lu,%.2f,%d,%.0f,%lld,%d,%.1f,%.3f,%d\n", n, ctl_action_name[act],
+		fprintf(csv, ",%d,%s,%lu,%lu,%lu,%d,%lu,%.2f,%d,%.0f,%lld,%d,%.1f,%.3f,%d,%.1f\n", n, ctl_action_name[act],
 			n_rtt_events, n_map_full, n_flow_drop, werr, n_ts_cleaned, s.target, ctl_in_cooldown(&c, &s, now),
-			hw_rate(s.rate), backlog, binding, load, s.integ, s.stale);
+			hw_rate(s.rate), backlog, binding, load, s.integ, s.stale, s.peak);
 tick_done:
 		if (duration_s > 0 && now - t_start >= duration_s * 1e9)
 			break;

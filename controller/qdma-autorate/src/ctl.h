@@ -33,6 +33,13 @@ struct ctl_cfg {
 	uint64_t stale_ns;			/* v5: loaded but no ePPing sample for this long -> floor; 0 = off */
 	bool ceil_creep;			/* v5: +2% ceiling after 5 min pinned at it with low delay */
 	unsigned int min_samples;
+	/* v6 flap: no configured floor/ceil/start; the cap is learned (see step_flap in ctl.c) */
+	bool flap;
+	double flap_margin;			/* cap = peak * (1 - margin) */
+	double flap_raise_frac;			/* peak * (1 + frac) per raise */
+	uint64_t flap_raise_ns;			/* pinned at the cap, clean and binding this long -> raise */
+	uint64_t flap_quiet_ns;			/* no raise this soon after a cut (no sawtooth at the edge) */
+	uint64_t flap_forget_ns;		/* peak untouched this long -> forget it, open, relearn; 0 = never */
 };
 
 struct ctl_state {
@@ -46,6 +53,10 @@ struct ctl_state {
 	bool stale;				/* v5: rate forced to the floor by missing samples */
 	double ceil;				/* v5: current ceiling (ceil creep); 0 = cfg ceil */
 	uint64_t ceil_since, ceil_raised;	/* v5: start of the current at-ceiling run, last raise */
+	double peak;				/* v6 flap: learned peak, Mbit/s; 0 = not learned yet (open) */
+	double best_clean;			/* v6 flap: highest 1 s WAN rx seen with low delay while open */
+	uint64_t pin_since;			/* v6 flap: start of the current pinned-at-cap run */
+	uint64_t peak_changed;			/* v6 flap: last seed, cut or raise */
 };
 
 /* v4 binding detector: did the LAN qdiscs hold a backlog on >= frac of the last n ticks? */
@@ -62,7 +73,7 @@ double hw_quantum(double mbps);
 double hw_rate(double mbps);		/* what the hardware actually enforces (rounded down) */
 
 enum ctl_action { ACT_HOLD, ACT_DEC, ACT_INC, ACT_NOSIG, ACT_HOLDOFF, ACT_COOLDOWN, ACT_INC_FAST, ACT_NOBIND,
-		  ACT_PROBEWAIT, ACT_NOLOAD, ACT_STALE, ACT_EXCESS };
+		  ACT_PROBEWAIT, ACT_NOLOAD, ACT_STALE, ACT_EXCESS, ACT_OPEN, ACT_SEED, ACT_RAISE, ACT_FORGET };
 bool ctl_in_cooldown(const struct ctl_cfg *c, const struct ctl_state *s, uint64_t now);
 extern const char *ctl_action_name[];
 
@@ -72,6 +83,8 @@ bool flow_delta(const struct flow_win *f, const struct ctl_cfg *c, uint64_t now,
 #define CREEP_NS (300000 * NS_MS)		/* ceil creep: 5 min at the ceiling, 5 min between raises */
 #define CREEP_FRAC 1.02
 double ctl_ceil(const struct ctl_cfg *c, const struct ctl_state *s);
+/* The cap in force: flap -> learned peak minus the margin on the quantum (0 = open); else ctl_ceil(). */
+double ctl_cap(const struct ctl_cfg *c, const struct ctl_state *s);
 double median(double *v, int n);
 /*
  * achieved: WAN rx Mbit/s over the last tick (v2 rules); load: WAN rx Mbit/s over the last 1 s (v5 load gate);
