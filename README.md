@@ -200,7 +200,14 @@ download. A line that never bloats is never shaped.
 ```
 
 Tested so far: host self-tests, plus a dry run on my AT&T 1 Gbit fiber, where it correctly stayed open under ~1 Gbit of
-load (fiber doesn't bloat). It has not been run on a cable line yet; reports welcome.
+load (fiber doesn't bloat). It has not been run on a cable line yet.
+
+**Please test and post your results.** Flap mode needs real lines to prove itself, cable especially.
+If you try it, open a GitHub issue with:
+
+- your ISP, plan speeds and line type (cable, fiber, DSL)
+- a [Waveform bufferbloat test](https://www.waveform.com/tools/bufferbloat) with flap off and with it on
+- the lines from `logread -e qdma-autorate` (when it set, cut or raised its cap)
 
 ### Choosing the ceiling
 
