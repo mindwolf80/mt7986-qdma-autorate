@@ -240,7 +240,7 @@ option args '--cir 300 --ceil 348'
 
 ## Building
 
-GitHub Actions builds both packages with `openwrt/gh-action-sdk` and the 25.12.6 `mediatek-filogic` SDK image, and runs
+GitHub Actions builds both packages with the 25.12.6 `mediatek-filogic` SDK when the code or build files change, and runs
 the host self-tests (`kmod/qdma-rl/src/enc_test.c`, `controller/qdma-autorate/src/ctl_test.c`).
 
 With a local SDK, add this repository as a feed (`src-link qdma /path/to/repo` in `feeds.conf`), then:

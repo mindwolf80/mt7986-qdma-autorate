@@ -1,7 +1,17 @@
 name: build
 on:
   push:
+    paths:
+      - 'kmod/**'
+      - 'controller/**'
+      - '.github/workflows/build.yml'
+      - '.github/lean-sdk.sh'
   pull_request:
+    paths:
+      - 'kmod/**'
+      - 'controller/**'
+      - '.github/workflows/build.yml'
+      - '.github/lean-sdk.sh'
   workflow_dispatch:
     inputs:
       tag:
@@ -14,11 +24,19 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      SDK_URL: https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic/openwrt-sdk-25.12.6-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+      SDK_SHA256: 1c04ac47bdfc361d6aab299eb520d570e368013dedcb8d29cf39dc7168ae642e
     steps:
       - uses: actions/checkout@v4
         with:
           path: feed
           ref: ${{ inputs.tag || github.ref }}
+
+      # Build script from the workflow's own commit: older tags don't carry it
+      - uses: actions/checkout@v4
+        with:
+          path: ci
 
       - name: Self-tests (host)
         run: |
@@ -26,18 +44,45 @@ jobs:
           cd "$GITHUB_WORKSPACE/feed/controller/qdma-autorate/src" && cc -O2 -Wall -Wextra -o /tmp/ctl_test ctl_test.c ctl.c -lm && /tmp/ctl_test
           cd "$GITHUB_WORKSPACE/feed/controller/qdma-autorate/files" && sh -n qdma-autorate.init && sh -n qdma-autorate.hotplug
 
-      - run: mkdir -p out
+      - name: Host tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential gawk zstd file rsync unzip python3
+
+      # Unpacked SDK with the prebuilt libraries, saved after the first run
+      - name: Restore prepared SDK
+        id: sdk
+        uses: actions/cache/restore@v4
+        with:
+          path: out
+          key: sdk-libs-1-${{ env.SDK_SHA256 }}
+
+      - name: Prepare SDK (download, build libbpf, libelf, zlib)
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o sdk.tar.zst "$SDK_URL"
+          echo "$SDK_SHA256  sdk.tar.zst" | sha256sum -c
+          mkdir out && tar --zstd -xf sdk.tar.zst -C out --strip-components=1
+          cd out
+          sed 's,https://git.openwrt.org/openwrt/,https://github.com/openwrt/,' feeds.conf.default | grep ' base ' > feeds.conf
+          ./scripts/feeds update base
+          ./scripts/feeds install libbpf elfutils zlib
+          "$GITHUB_WORKSPACE/ci/.github/lean-sdk.sh" libbpf libelf
+          make package/libbpf/compile package/elfutils/compile package/zlib/compile V=s -j"$(nproc)"
+
+      - name: Save prepared SDK
+        if: steps.sdk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: out
+          key: sdk-libs-1-${{ env.SDK_SHA256 }}
 
       - name: Build with OpenWrt SDK (25.12.6 mediatek/filogic)
-        uses: openwrt/gh-action-sdk@f5813d30eeef3534b58ac7e79c5d8842b6035434
-        env:
-          ARCH: mediatek-filogic-25.12.6
-          FEED_DIR: ${{ github.workspace }}/feed
-          ARTIFACTS_DIR: ${{ github.workspace }}/out
-          PACKAGES: qdma-rl qdma-autorate
-          NO_REFRESH_CHECK: 1
-          NO_SHFMT_CHECK: 1
-          V: s
+        run: |
+          cd out
+          echo "src-link action $GITHUB_WORKSPACE/feed" >> feeds.conf
+          ./scripts/feeds update action
+          ./scripts/feeds install -p action -f qdma-rl qdma-autorate
+          "$GITHUB_WORKSPACE/ci/.github/lean-sdk.sh" kmod-qdma-rl qdma-autorate
+          make package/qdma-rl/compile package/qdma-autorate/compile V=s -j"$(nproc)"
 
       - name: Collect and check
         run: |
